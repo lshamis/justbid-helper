@@ -48,7 +48,27 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.fftpack import dct
 from scipy.sparse import csr_matrix
 
-from fetch_catalog import DEFAULT_USER_AGENT, JustBidClient
+from fetch_catalog import DEFAULT_USER_AGENT, KNOWN_CONDITIONS, JustBidClient
+
+_CONDITION_HTML_RE = re.compile(
+    r"Condition:\s*(?:<[^>]+>\s*)*([A-Za-z][A-Za-z0-9\s\-/]{1,30})",
+    re.I,
+)
+
+
+def extract_condition_from_html(html_text: str) -> str:
+    """Fast regex extraction of item condition from a JustBid /item/... page."""
+    m = _CONDITION_HTML_RE.search(html_text)
+    if m:
+        raw = re.sub(r"\s+", " ", m.group(1)).strip()
+        for cond in KNOWN_CONDITIONS:
+            if cond.lower() in raw.lower():
+                return cond
+        return raw
+    for cond in KNOWN_CONDITIONS:
+        if re.search(rf"\b{re.escape(cond)}\b", html_text, re.I):
+            return cond
+    return "Unknown"
 
 # Precomputed popcount lookup table for 16-bit integers (fast vectorized Hamming distance)
 _POPCOUNT16 = np.array([bin(i).count("1") for i in range(65536)], dtype=np.uint8)
@@ -608,7 +628,7 @@ class ClusterTrackerDB:
             r["name"]
             for r in self.conn.execute("PRAGMA table_info(active_listings)").fetchall()
         }
-        for col in ("img_sha256", "img_dhash", "img_phash"):
+        for col in ("img_sha256", "img_dhash", "img_phash", "condition"):
             if col not in existing_cols:
                 self.conn.execute(f"ALTER TABLE active_listings ADD COLUMN {col} TEXT")
 
@@ -648,6 +668,16 @@ class ClusterTrackerDB:
             SET img_sha256 = ?, img_dhash = ?, img_phash = ?
             WHERE listing_id = ?
             """,
+            rows,
+        )
+        self.conn.commit()
+
+    def update_conditions(self, rows: list[tuple[str, str]]) -> None:
+        """Update (condition, listing_id) in batch."""
+        if not rows:
+            return
+        self.conn.executemany(
+            "UPDATE active_listings SET condition = ? WHERE listing_id = ?",
             rows,
         )
         self.conn.commit()
@@ -961,6 +991,121 @@ class ClusterTrackerDB:
         self.conn.close()
 
 
+def sync_cluster_conditions(
+    db: ClusterTrackerDB,
+    clusters: list[dict[str, Any]],
+    *,
+    max_fetches: int = 400,
+    workers: int = 4,
+    delay: float = 0.15,
+    timeout: float = 15.0,
+) -> int:
+    """Rate-limit-safe condition fetcher for clustered items.
+
+    - Only fetches items belonging to clusters (skipping one-off items).
+    - Uses round-robin priority across clusters so every cluster gets at least
+      one sampled condition quickly before filling in all remaining units.
+    - Enforces a per-run cap (`max_fetches`), low concurrency (`workers`),
+      per-request delay (`delay`), and an immediate circuit breaker on 429/403/503.
+    """
+    if max_fetches <= 0 or not clusters:
+        return 0
+
+    # Round-robin priority: (index_in_cluster, -cluster_size) so top clusters get 1st sample first
+    candidates: list[tuple[int, int, dict[str, Any]]] = []
+    seen_lids: set[str] = set()
+    for cl in clusters:
+        c_size = cl["count"]
+        for pos, it in enumerate(cl["items"]):
+            lid = str(it.get("listing_id") or "")
+            if not lid or lid in seen_lids:
+                continue
+            if it.get("condition") or not it.get("url"):
+                continue
+            seen_lids.add(lid)
+            candidates.append((pos, -c_size, it))
+
+    if not candidates:
+        return 0
+
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    todo_items = [x[2] for x in candidates[:max_fetches]]
+    remaining_after = len(candidates) - len(todo_items)
+
+    print(
+        f"Fetching item conditions for {len(todo_items):,} clustered listings "
+        f"({remaining_after:,} remaining for future runs) with {workers} workers, "
+        f"{delay:.2f}s delay...",
+        file=sys.stderr,
+    )
+
+    stop_event = threading.Event()
+    tls = threading.local()
+
+    def _get_sess() -> requests.Session:
+        s = getattr(tls, "sess", None)
+        if s is None:
+            s = requests.Session()
+            s.headers.update({"User-Agent": DEFAULT_USER_AGENT})
+            tls.sess = s
+        return s
+
+    def _fetch_one(it: dict[str, Any]) -> tuple[str, str, dict[str, Any]] | None:
+        if stop_event.is_set():
+            return None
+        if delay > 0:
+            time.sleep(delay)
+        if stop_event.is_set():
+            return None
+        sess = _get_sess()
+        try:
+            resp = sess.get(it["url"], timeout=timeout)
+            if resp.status_code in (403, 429, 503):
+                stop_event.set()
+                print(
+                    f"Rate limit / HTTP {resp.status_code} detected — pausing condition "
+                    f"fetches for the rest of this run.",
+                    file=sys.stderr,
+                )
+                return None
+            if resp.status_code == 200 and resp.text:
+                cond = extract_condition_from_html(resp.text)
+                return (cond, str(it["listing_id"]), it)
+        except Exception:
+            return None
+        return None
+
+    t0 = time.monotonic()
+    batch: list[tuple[str, str]] = []
+    fetched = 0
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        futures = [pool.submit(_fetch_one, it) for it in todo_items]
+        for fut in as_completed(futures):
+            res = fut.result()
+            if res is not None:
+                cond, lid, it_obj = res
+                it_obj["condition"] = cond
+                batch.append((cond, lid))
+                fetched += 1
+                if len(batch) >= 50:
+                    db.update_conditions(batch)
+                    batch.clear()
+
+    if batch:
+        db.update_conditions(batch)
+
+    elapsed = time.monotonic() - t0
+    rate = fetched / elapsed if elapsed > 0 else 0
+    print(
+        f"Condition sync complete in {elapsed:.1f}s: "
+        f"{fetched:,}/{len(todo_items):,} fetched ({rate:.1f} req/s)"
+        f"{' [stopped early on rate limit]' if stop_event.is_set() else ''}.",
+        file=sys.stderr,
+    )
+    return fetched
+
+
 def sync_image_hashes(
     db: ClusterTrackerDB,
     *,
@@ -1267,14 +1412,49 @@ def generate_html_report(
             variants_html = f'<ul class="variants">{v_items}</ul>'
 
         item_rows = []
+        cond_counts: Counter[str] = Counter()
+        for it in cl["items"]:
+            c_val = it.get("condition")
+            if c_val and c_val != "Unknown":
+                cond_counts[c_val] += 1
+
+        checked_total = sum(cond_counts.values())
+        appears_new_cnt = cond_counts.get("Appears New", 0)
+        if checked_total == 0:
+            cond_class = "unknown"
+            cond_pill_html = ""
+        elif appears_new_cnt == checked_total:
+            cond_class = "all_new"
+            suffix = (
+                f"{checked_total}/{cl['count']} checked"
+                if checked_total < cl["count"]
+                else f"{checked_total}/{cl['count']}"
+            )
+            cond_pill_html = (
+                f'<span class="pill cond-new">Appears New ({suffix})</span>'
+            )
+        elif appears_new_cnt > 0:
+            cond_class = "mixed"
+            parts = [f"{k} {v}" for k, v in cond_counts.most_common(3)]
+            cond_pill_html = (
+                f'<span class="pill cond-mixed">{html_lib.escape(" · ".join(parts))}</span>'
+            )
+        else:
+            cond_class = "non_new"
+            parts = [f"{k} {v}" for k, v in cond_counts.most_common(2)]
+            cond_pill_html = (
+                f'<span class="pill cond-bad">{html_lib.escape(" · ".join(parts))}</span>'
+            )
+
         for it in cl["items"][:50]:
             url = html_lib.escape(it.get("url") or "#")
             ret = fmt_money(it.get("retail_price"))
             loc = html_lib.escape(it.get("location") or "")
             ends = html_lib.escape((it.get("ends_at") or "")[:16].replace("T", " "))
+            it_cond = html_lib.escape(it.get("condition") or "—")
             it_title = html_lib.escape(it.get("title") or "")
             item_rows.append(
-                f"<tr><td>{ret}</td><td>{loc}</td><td>{ends} UTC</td>"
+                f"<tr><td>{it_cond}</td><td>{ret}</td><td>{loc}</td><td>{ends} UTC</td>"
                 f'<td><a href="{url}" target="_blank" rel="noopener">{it_title}</a></td></tr>'
             )
         more_note = (
@@ -1299,6 +1479,7 @@ def generate_html_report(
             f"""
             <article class="card"
               data-status="{status}"
+              data-cond="{cond_class}"
               data-count="{cl['count']}"
               data-new-count="{new_cnt}"
               data-retail="{median_retail_num}"
@@ -1312,6 +1493,7 @@ def generate_html_report(
                     <span class="badge {badge_cls}">{badge_text}</span>
                     <span class="pill count-pill">{cl['count']} units</span>
                     <span class="pill">Retail {retail_str}</span>
+                    {cond_pill_html}
                     <span class="muted">First seen {html_lib.escape(cl.get('first_seen_date', ''))}</span>
                   </div>
                   <h3>{title_esc}</h3>
@@ -1320,7 +1502,7 @@ def generate_html_report(
                   <details>
                     <summary>View {cl['count']} active listings (sorted by ending soonest)</summary>
                     <table>
-                      <thead><tr><th>Retail</th><th>Location</th><th>Ends</th><th>Listing</th></tr></thead>
+                      <thead><tr><th>Condition</th><th>Retail</th><th>Location</th><th>Ends</th><th>Listing</th></tr></thead>
                       <tbody>{"".join(item_rows)}</tbody>
                     </table>
                     {more_note}
@@ -1381,7 +1563,9 @@ def generate_html_report(
     .badge-ongoing {{ background: #e2e8f0; color: #334155; }}
     .pill {{ font-size: 12px; background: #f1f5f9; padding: 3px 8px; border-radius: 6px; font-weight: 600; }}
     .count-pill {{ background: #dbeafe; color: #1e40af; }}
-    .bid-pill {{ background: #ecfdf5; color: #065f46; }}
+    .cond-new {{ background: #dcfce7; color: #166534; }}
+    .cond-mixed {{ background: #fef3c7; color: #92400e; }}
+    .cond-bad {{ background: #fee2e2; color: #991b1b; }}
     h3 {{ margin: 0 0 6px; font-size: 16px; line-height: 1.35; }}
     .meta {{ font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
     .muted {{ font-size: 12px; color: var(--muted); }}
@@ -1438,6 +1622,12 @@ def generate_html_report(
           <option value="">All Locations</option>
           {loc_options}
         </select>
+        <select id="condFilter" class="ctrl-select" title="Filter by item condition">
+          <option value="">All Conditions</option>
+          <option value="all_new">Appears New Only</option>
+          <option value="has_new">Has Appears New</option>
+          <option value="non_new">Non-New Only</option>
+        </select>
         <input id="minUnits" class="ctrl-input num-input" type="number" min="1" step="1" placeholder="Min units" />
         <input id="minRetail" class="ctrl-input num-input" type="number" min="0" step="10" placeholder="Min retail $" />
         <input id="maxRetail" class="ctrl-input num-input" type="number" min="0" step="10" placeholder="Max retail $" />
@@ -1456,6 +1646,7 @@ def generate_html_report(
     const search = document.getElementById('search');
     const sortBy = document.getElementById('sortBy');
     const locFilter = document.getElementById('locFilter');
+    const condFilter = document.getElementById('condFilter');
     const minUnits = document.getElementById('minUnits');
     const minRetail = document.getElementById('minRetail');
     const maxRetail = document.getElementById('maxRetail');
@@ -1472,6 +1663,7 @@ def generate_html_report(
     function applyFilter() {{
       const q = search.value.trim().toLowerCase();
       const loc = locFilter.value;
+      const cond = condFilter.value;
       const minU = numVal(minUnits, 0);
       const minR = numVal(minRetail, 0);
       const maxR = numVal(maxRetail, Infinity);
@@ -1481,10 +1673,15 @@ def generate_html_report(
         const statusOk = currentFilter === 'ALL' || c.dataset.status === currentFilter;
         const textOk = !q || c.dataset.search.includes(q);
         const locOk = !loc || c.dataset.locations.includes('|' + loc + '|');
+        const cCond = c.dataset.cond;
+        const condOk = !cond
+          || (cond === 'all_new' && cCond === 'all_new')
+          || (cond === 'has_new' && (cCond === 'all_new' || cCond === 'mixed'))
+          || (cond === 'non_new' && cCond === 'non_new');
         const unitsOk = (parseInt(c.dataset.count, 10) || 0) >= minU;
         const retail = parseFloat(c.dataset.retail) || 0;
         const retailOk = retail >= minR && retail <= maxR;
-        const ok = statusOk && textOk && locOk && unitsOk && retailOk;
+        const ok = statusOk && textOk && locOk && condOk && unitsOk && retailOk;
         c.classList.toggle('hidden', !ok);
         if (ok) shown++;
       }});
@@ -1523,12 +1720,14 @@ def generate_html_report(
       el.addEventListener('input', applyFilter)
     );
     locFilter.addEventListener('change', applyFilter);
+    condFilter.addEventListener('change', applyFilter);
     sortBy.addEventListener('change', applySort);
     resetBtn.addEventListener('click', () => {{
       currentFilter = 'ALL';
       tabs.forEach(x => x.classList.toggle('active', x.dataset.filter === 'ALL'));
       search.value = '';
       locFilter.value = '';
+      condFilter.value = '';
       minUnits.value = '';
       minRetail.value = '';
       maxRetail.value = '';
@@ -1644,6 +1843,24 @@ def main() -> int:
         help="Concurrent HTTP workers for thumbnail hashing (default: 32)",
     )
     parser.add_argument(
+        "--max-condition-fetches",
+        type=int,
+        default=400,
+        help="Max clustered item detail pages to fetch per run for condition (default: 400; 0 to disable)",
+    )
+    parser.add_argument(
+        "--condition-workers",
+        type=int,
+        default=4,
+        help="Concurrent HTTP workers for item condition fetches (default: 4)",
+    )
+    parser.add_argument(
+        "--condition-delay",
+        type=float,
+        default=0.15,
+        help="Per-worker delay in seconds between condition fetches (default: 0.15)",
+    )
+    parser.add_argument(
         "--delay",
         type=float,
         default=0.0,
@@ -1721,6 +1938,15 @@ def main() -> int:
             f"in {time.monotonic() - t0:.2f}s.",
             file=sys.stderr,
         )
+
+        if args.max_condition_fetches > 0:
+            sync_cluster_conditions(
+                db,
+                clusters,
+                max_fetches=args.max_condition_fetches,
+                workers=args.condition_workers,
+                delay=args.condition_delay,
+            )
 
         summary = db.match_and_update(
             clusters,
