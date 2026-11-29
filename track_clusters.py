@@ -119,8 +119,8 @@ def assemble_clusters(
 
         cluster_members.sort(
             key=lambda x: (
-                x.get("current_bid") if x.get("current_bid") is not None else 1e9,
                 x.get("end_timestamp") or 1e12,
+                x.get("retail_price") or 0,
             )
         )
 
@@ -132,11 +132,6 @@ def assemble_clusters(
             x["retail_price"]
             for x in cluster_members
             if x.get("retail_price") is not None
-        ]
-        bids = [
-            x["current_bid"]
-            for x in cluster_members
-            if x.get("current_bid") is not None
         ]
         ends = [
             x["ends_at"] for x in cluster_members if x.get("ends_at") is not None
@@ -165,10 +160,6 @@ def assemble_clusters(
                 if retails
                 else None,
                 "max_retail": max(retails) if retails else None,
-                "min_current_bid": min(bids) if bids else None,
-                "median_current_bid": round(statistics.median(bids), 2)
-                if bids
-                else None,
                 "locations": dict(loc_counts.most_common()),
                 "earliest_end": min(ends) if ends else None,
                 "latest_end": max(ends) if ends else None,
@@ -1278,14 +1269,12 @@ def generate_html_report(
         item_rows = []
         for it in cl["items"][:50]:
             url = html_lib.escape(it.get("url") or "#")
-            bid = fmt_money(it.get("current_bid"))
             ret = fmt_money(it.get("retail_price"))
             loc = html_lib.escape(it.get("location") or "")
             ends = html_lib.escape((it.get("ends_at") or "")[:16].replace("T", " "))
             it_title = html_lib.escape(it.get("title") or "")
             item_rows.append(
-                f'<tr><td><a href="{url}" target="_blank" rel="noopener">{bid}</a></td>'
-                f"<td>{ret}</td><td>{loc}</td><td>{ends} UTC</td>"
+                f"<tr><td>{ret}</td><td>{loc}</td><td>{ends} UTC</td>"
                 f'<td><a href="{url}" target="_blank" rel="noopener">{it_title}</a></td></tr>'
             )
         more_note = (
@@ -1299,12 +1288,6 @@ def generate_html_report(
             (all_titles_blob + " " + " ".join(cl["locations"].keys())).lower()
         )
         median_retail_num = cl.get("median_retail") or 0
-        min_bid_num = cl.get("min_current_bid") if cl.get("min_current_bid") is not None else 1e9
-        discount_num = (
-            round((1.0 - min_bid_num / median_retail_num) * 100.0, 1)
-            if median_retail_num > 0 and min_bid_num < 1e9
-            else 0.0
-        )
         earliest_end_ts = min(
             (it["end_timestamp"] for it in cl["items"] if it.get("end_timestamp")),
             default=9999999999,
@@ -1319,8 +1302,6 @@ def generate_html_report(
               data-count="{cl['count']}"
               data-new-count="{new_cnt}"
               data-retail="{median_retail_num}"
-              data-min-bid="{min_bid_num}"
-              data-discount="{discount_num}"
               data-earliest-end="{earliest_end_ts}"
               data-locations="{locs_pipe}"
               data-search="{search_blob}">
@@ -1331,16 +1312,15 @@ def generate_html_report(
                     <span class="badge {badge_cls}">{badge_text}</span>
                     <span class="pill count-pill">{cl['count']} units</span>
                     <span class="pill">Retail {retail_str}</span>
-                    <span class="pill bid-pill">Lowest bid {fmt_money(cl.get('min_current_bid'))}</span>
                     <span class="muted">First seen {html_lib.escape(cl.get('first_seen_date', ''))}</span>
                   </div>
                   <h3>{title_esc}</h3>
                   <div class="meta">Locations: {locs_str}</div>
                   {variants_html}
                   <details>
-                    <summary>View {cl['count']} active listings (sorted by lowest bid)</summary>
+                    <summary>View {cl['count']} active listings (sorted by ending soonest)</summary>
                     <table>
-                      <thead><tr><th>Bid</th><th>Retail</th><th>Location</th><th>Ends</th><th>Listing</th></tr></thead>
+                      <thead><tr><th>Retail</th><th>Location</th><th>Ends</th><th>Listing</th></tr></thead>
                       <tbody>{"".join(item_rows)}</tbody>
                     </table>
                     {more_note}
@@ -1451,8 +1431,6 @@ def generate_html_report(
           <option value="units_desc">Sort: Most Units</option>
           <option value="retail_desc">Sort: Highest Retail $</option>
           <option value="retail_asc">Sort: Lowest Retail $</option>
-          <option value="bid_asc">Sort: Lowest Current Bid</option>
-          <option value="discount_desc">Sort: Biggest Discount %</option>
           <option value="ending_asc">Sort: Ending Soonest</option>
           <option value="new_desc">Sort: Most New Units Added</option>
         </select>
@@ -1463,7 +1441,6 @@ def generate_html_report(
         <input id="minUnits" class="ctrl-input num-input" type="number" min="1" step="1" placeholder="Min units" />
         <input id="minRetail" class="ctrl-input num-input" type="number" min="0" step="10" placeholder="Min retail $" />
         <input id="maxRetail" class="ctrl-input num-input" type="number" min="0" step="10" placeholder="Max retail $" />
-        <input id="maxBid" class="ctrl-input num-input" type="number" min="0" step="5" placeholder="Max low bid $" />
         <button id="resetBtn" class="btn-reset" type="button">Reset</button>
       </div>
     </div>
@@ -1482,7 +1459,6 @@ def generate_html_report(
     const minUnits = document.getElementById('minUnits');
     const minRetail = document.getElementById('minRetail');
     const maxRetail = document.getElementById('maxRetail');
-    const maxBid = document.getElementById('maxBid');
     const resetBtn = document.getElementById('resetBtn');
     const visibleCount = document.getElementById('visibleCount');
     const cards = Array.from(document.querySelectorAll('.card'));
@@ -1499,7 +1475,6 @@ def generate_html_report(
       const minU = numVal(minUnits, 0);
       const minR = numVal(minRetail, 0);
       const maxR = numVal(maxRetail, Infinity);
-      const maxB = numVal(maxBid, Infinity);
 
       let shown = 0;
       cards.forEach(c => {{
@@ -1509,9 +1484,7 @@ def generate_html_report(
         const unitsOk = (parseInt(c.dataset.count, 10) || 0) >= minU;
         const retail = parseFloat(c.dataset.retail) || 0;
         const retailOk = retail >= minR && retail <= maxR;
-        const bid = parseFloat(c.dataset.minBid);
-        const bidOk = !Number.isFinite(maxB) || (Number.isFinite(bid) && bid <= maxB);
-        const ok = statusOk && textOk && locOk && unitsOk && retailOk && bidOk;
+        const ok = statusOk && textOk && locOk && unitsOk && retailOk;
         c.classList.toggle('hidden', !ok);
         if (ok) shown++;
       }});
@@ -1527,10 +1500,6 @@ def generate_html_report(
           (b.dataset.retail - a.dataset.retail) || (b.dataset.count - a.dataset.count),
         retail_asc: (a, b) =>
           (a.dataset.retail - b.dataset.retail) || (b.dataset.count - a.dataset.count),
-        bid_asc: (a, b) =>
-          (a.dataset.minBid - b.dataset.minBid) || (b.dataset.retail - a.dataset.retail),
-        discount_desc: (a, b) =>
-          (b.dataset.discount - a.dataset.discount) || (b.dataset.retail - a.dataset.retail),
         ending_asc: (a, b) =>
           (a.dataset.earliestEnd - b.dataset.earliestEnd) || (b.dataset.count - a.dataset.count),
         new_desc: (a, b) =>
@@ -1550,7 +1519,7 @@ def generate_html_report(
       applyFilter();
     }}));
 
-    [search, minUnits, minRetail, maxRetail, maxBid].forEach(el =>
+    [search, minUnits, minRetail, maxRetail].forEach(el =>
       el.addEventListener('input', applyFilter)
     );
     locFilter.addEventListener('change', applyFilter);
@@ -1563,7 +1532,6 @@ def generate_html_report(
       minUnits.value = '';
       minRetail.value = '';
       maxRetail.value = '';
-      maxBid.value = '';
       sortBy.value = 'units_desc';
       applySort();
       applyFilter();
@@ -1598,15 +1566,14 @@ def print_terminal_summary(
         print(f"\n--- {label} (showing up to {top_n} of {len(subset)}) ---")
         for cl in subset[:top_n]:
             delta = f" (+{cl['new_item_count']} new)" if status == "GROWING" else ""
-            cheapest_url = cl["items"][0].get("url", "") if cl["items"] else ""
+            first_url = cl["items"][0].get("url", "") if cl["items"] else ""
             print(
                 f"  [{cl['count']:3d} units{delta}] "
                 f"Retail {fmt_money(cl['median_retail'])} | "
-                f"Low bid {fmt_money(cl['min_current_bid'])} | "
                 f"{cl['canonical_title'][:72]}"
             )
-            if cheapest_url:
-                print(f"      -> {cheapest_url}")
+            if first_url:
+                print(f"      -> {first_url}")
 
 
 def main() -> int:
