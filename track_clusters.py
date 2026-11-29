@@ -1845,8 +1845,8 @@ def main() -> int:
     parser.add_argument(
         "--max-condition-fetches",
         type=int,
-        default=400,
-        help="Max clustered item detail pages to fetch per run for condition (default: 400; 0 to disable)",
+        default=500,
+        help="Max clustered item detail pages to fetch per run for condition (default: 500; 0 to disable)",
     )
     parser.add_argument(
         "--condition-workers",
