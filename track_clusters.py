@@ -108,9 +108,21 @@ def hamming64_vec(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def compute_image_hashes(img_bytes: bytes) -> tuple[str, str, str]:
-    """Compute (sha256_hex, dhash_hex_16, phash_hex_16) from image bytes."""
+    """Compute (sha256_hex, dhash_hex_16, phash_hex_16) from image bytes.
+
+    Composites transparent PNGs/palette images onto a white background before
+    grayscale conversion so they match JPEG versions of the same product photo.
+    """
     sha = hashlib.sha256(img_bytes).hexdigest()
-    im = Image.open(io.BytesIO(img_bytes)).convert("L")
+    im = Image.open(io.BytesIO(img_bytes))
+    if im.mode in ("RGBA", "LA") or (
+        im.mode == "P" and "transparency" in im.info
+    ):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(bg, rgba).convert("L")
+    else:
+        im = im.convert("L")
 
     # 64-bit dHash (9x8 horizontal gradient)
     g9 = np.asarray(im.resize((9, 8), Image.Resampling.BILINEAR), dtype=np.float32)
@@ -662,6 +674,25 @@ class ClusterTrackerDB:
             self.conn.execute("ALTER TABLE known_clusters ADD COLUMN canonical_phash TEXT")
         if "first_seen_ts" not in kc_cols:
             self.conn.execute("ALTER TABLE known_clusters ADD COLUMN first_seen_ts INTEGER")
+
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)"
+        )
+        # One-time migration: re-hash .png thumbnails with white-background alpha compositing
+        migrated = self.conn.execute(
+            "SELECT value FROM meta WHERE key = 'png_white_bg_v1'"
+        ).fetchone()
+        if not migrated:
+            self.conn.execute(
+                """
+                UPDATE active_listings
+                SET img_dhash = NULL, img_phash = NULL
+                WHERE LOWER(image_url) LIKE '%.png%'
+                """
+            )
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('png_white_bg_v1', '1')"
+            )
 
         self.conn.commit()
 
