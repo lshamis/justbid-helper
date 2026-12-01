@@ -238,11 +238,15 @@ def _group_by_image_raw(
     items: list[dict[str, Any]],
     *,
     max_hamming: int = 6,
+    min_fuzzy_title_jaccard: float = 0.12,
 ) -> list[list[dict[str, Any]]]:
     """Pass 1: group items by perceptual image hash (pHash + dHash).
 
-    Returns raw member lists (including size 1/2 groups) so a second pass can
-    merge them by text before applying min_cluster_size.
+    Includes two false-merge guards:
+    - Skips low-entropy dHashes (< 8 or > 56 bits set) such as blank/placeholder images.
+    - Requires minimal title token overlap (>= 0.12 Jaccard) when merging two
+      *non-identical* image hashes so unrelated silhouettes (e.g., thin vertical
+      poles or diagonal bars on white) do not collide.
     """
     exact_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     unhashed: list[dict[str, Any]] = []
@@ -250,7 +254,11 @@ def _group_by_image_raw(
         ph = it.get("img_phash")
         dh = it.get("img_dhash")
         if ph and dh:
-            exact_groups[(ph, dh)].append(it)
+            dh_bits = int(dh, 16).bit_count()
+            if 8 <= dh_bits <= 56:
+                exact_groups[(ph, dh)].append(it)
+            else:
+                unhashed.append(it)
         else:
             unhashed.append(it)
 
@@ -264,6 +272,16 @@ def _group_by_image_raw(
 
     phashes = np.array([int(k[0], 16) for k in keys], dtype=np.uint64)
     dhashes = np.array([int(k[1], 16) for k in keys], dtype=np.uint64)
+
+    # Precompute union of normalized title tokens per exact-hash group
+    group_tokens: list[set[str]] = []
+    for k in keys:
+        toks: set[str] = set()
+        for it in exact_groups[k]:
+            nt = normalize_title(it.get("title"))
+            if nt:
+                toks.update(nt.split())
+        group_tokens.append(toks)
 
     n_bands = 8
     band_bits = 8
@@ -302,10 +320,16 @@ def _group_by_image_raw(
             for a, b_idx in zip(gi[ok2].tolist(), gj[ok2].tolist()):
                 lo, hi = (a, b_idx) if a < b_idx else (b_idx, a)
                 pair_key = lo * M + hi
-                if pair_key not in seen_pairs:
-                    seen_pairs.add(pair_key)
-                    adj[lo].append(hi)
-                    adj[hi].append(lo)
+                if pair_key in seen_pairs:
+                    continue
+                seen_pairs.add(pair_key)
+                ta, tb = group_tokens[lo], group_tokens[hi]
+                if ta and tb:
+                    jac = len(ta & tb) / len(ta | tb)
+                    if jac < min_fuzzy_title_jaccard:
+                        continue
+                adj[lo].append(hi)
+                adj[hi].append(lo)
 
     visited: set[int] = set()
     member_groups: list[list[dict[str, Any]]] = []
