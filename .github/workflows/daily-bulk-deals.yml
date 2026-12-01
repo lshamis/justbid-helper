@@ -2,8 +2,8 @@ name: Daily JustBid Bulk Deals
 
 on:
   schedule:
-    # Runs hourly
-    - cron: "0 * * * *"
+    # Runs hourly at :37 to avoid top-of-the-hour GitHub Actions cron congestion
+    - cron: "37 * * * *"
   workflow_dispatch:
     inputs:
       full_sync:
